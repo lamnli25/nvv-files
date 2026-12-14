@@ -1,0 +1,73 @@
+# /mnt/docker-mnt-01/vaultwarden/docker-compose.yml
+# Traefik v3 + Vaultwarden, Let's Encrypt per TLS-Challenge
+#
+# Vorbereitung (einmalig):
+#   docker network create dockertoproxy
+#   mkdir -p /mnt/docker-mnt-01/vaultwarden/{vw-data,traefik}
+#   touch /mnt/docker-mnt-01/vaultwarden/traefik/acme.json
+#   chmod 600 /mnt/docker-mnt-01/vaultwarden/traefik/acme.json
+#   chown -R 1001:1002 /mnt/docker-mnt-01/vaultwarden
+#   getent group docker   # -> GID in DOCKER_GID unten eintragen
+
+services:
+  traefik:
+    image: traefik:v3.8.0
+    container_name: nvv-traefik-01
+    restart: unless-stopped
+    user: "1001:1002"
+    group_add:
+      - "${DOCKER_GID:-999}"        # Zugriff auf docker.sock ohne root
+    security_opt:
+      - no-new-privileges:true
+    command:
+      # Non-root darf keine Ports < 1024 binden -> intern 8080/8443
+      - --entrypoints.web.address=:8080
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:8443
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=dockertoproxy
+      - --certificatesresolvers.le.acme.tlschallenge=true
+      - --certificatesresolvers.le.acme.email=admin@nvv.de
+      - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
+      - --log.level=INFO
+    ports:
+      - "80:8080"
+      - "443:8443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /mnt/docker-mnt-01/vaultwarden/traefik/acme.json:/letsencrypt/acme.json
+    networks:
+      - dockertoproxy
+
+  vaultwarden:
+    image: vaultwarden/server:1.37.5
+    container_name: nvv-vaultwarden-01
+    restart: unless-stopped
+    user: "1001:1002"
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DOMAIN: "https://vault.nvv.de"
+      ROCKET_PORT: "8080"            # Non-root -> kein Port 80 im Container
+      SIGNUPS_ALLOWED: "false"
+      INVITATIONS_ALLOWED: "true"
+      # Argon2-Hash: docker run --rm -it vaultwarden/server /vaultwarden hash
+      # Jedes $ im Hash als $$ schreiben!
+      ADMIN_TOKEN: "${VW_ADMIN_TOKEN}"
+      LOG_LEVEL: "warn"
+    volumes:
+      - /mnt/docker-mnt-01/vaultwarden/vw-data:/data
+    networks:
+      - dockertoproxy
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.vaultwarden.rule=Host(`vault.nvv.de`)
+      - traefik.http.routers.vaultwarden.entrypoints=websecure
+      - traefik.http.routers.vaultwarden.tls.certresolver=le
+      - traefik.http.services.vaultwarden.loadbalancer.server.port=8080
+
+networks:
+  dockertoproxy:
+    external: true
